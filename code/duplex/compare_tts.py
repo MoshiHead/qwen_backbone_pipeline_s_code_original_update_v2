@@ -14,7 +14,8 @@ Measured per model:
   streaming   the server's batched call (several clauses in one request) works
   barge-in    time from a cancel to the synthesis actually stopping (tts_fast checks once
               per 80 ms frame)
-  determinism two greedy runs of the same phrase give identical audio
+  determinism two runs of the same phrase with the same seed give identical audio (the
+              code predictor samples, so unseeded runs always differ)
   instruct    whether the style instruction changes the audio on this model
   accuracy    Whisper (same model and settings as the input lane) transcribes every
               clip; word error rate against the text (pronunciation / intelligibility)
@@ -107,7 +108,8 @@ def verdict(ref, cand):
     add('barge-in cancel', cand['cancel']['all_cancelled'] and worst <= MAX_CANCEL_MS,
         f'stops within {worst:.0f} ms (limit {MAX_CANCEL_MS})')
     add('batched clauses', cand['batch_ok'], 'server-style multi-clause request')
-    add('deterministic', cand['deterministic'], 'two greedy runs identical', warn_only=True)
+    add('reproducible', cand['deterministic'], 'same seed gives identical audio (needed for the '
+        'style-instruction check)', warn_only=True)
     if cand.get('wer_mean') is not None and ref.get('wer_mean') is not None:
         add('pronunciation (WER)', cand['wer_mean'] <= ref['wer_mean'] + MAX_WER_INCREASE,
             f'{cand["wer_mean"]:.1%} vs {ref["wer_mean"]:.1%}')
@@ -180,6 +182,10 @@ def child_model(label, path, out_dir, repeats):
     for name, text in PHRASES.items():
         runs = []
         for i in range(repeats):
+            # Qwen3-TTS samples the code predictor's codebooks, so runs are random unless
+            # seeded. Run 0 and run 1 share a seed (the reproducibility check); later
+            # runs vary it, so the median covers more than one sample.
+            engine.seed(1000 + (0 if i < 2 else i))
             torch.cuda.synchronize()
             t = time.perf_counter()
             wavs, sr = engine.synthesize(text)
@@ -308,7 +314,7 @@ def render(report):
     row('barge-in cancel', lambda m: ', '.join(f'{x:.0f}' for x in m['cancel']['ms']) + ' ms'
         + ('' if m['cancel']['all_cancelled'] else ' (NOT all cancelled)'))
     row('batched clauses', lambda m: 'ok' if m['batch_ok'] else 'FAILED')
-    row('deterministic', lambda m: str(m['deterministic']))
+    row('reproducible (same seed)', lambda m: str(m['deterministic']))
     row('tts_fast', lambda m: str(m['tts_fast']))
     row('style instruction', lambda m: str(m['instruct']))
     row('Whisper WER (mean)', lambda m: f'{m["wer_mean"]:.1%}' if m.get('wer_mean') is not None else 'n/a')

@@ -22,6 +22,11 @@ def fake_modules(models):
     torch = types.ModuleType('torch')
     torch.bfloat16 = 'bf16'
     torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
+    rng = {'seed': None, 'calls': 0}
+
+    def manual_seed(v):
+        rng['seed'] = v
+    torch.manual_seed = manual_seed
 
     class FakeTTS:
         loaded = []
@@ -45,7 +50,13 @@ def fake_modules(models):
                 raise ValueError('instruct not supported')
             styled = 'instruct' in kw and self.cfg.get('instruct') == 'used'
             n = len(text) if isinstance(text, list) else 1
-            return [np.full(10, 0.5 if styled else 0.1, np.float32)] * n, 24000
+            base = 0.5 if styled else 0.1
+            # Like Qwen3-TTS: the code predictor samples. 'sampled' is reproducible only
+            # under the same seed; 'unseedable' never is.
+            rng['calls'] += 1
+            noise = {'sampled': rng['seed'] or 0, 'unseedable': rng['calls']}.get(self.cfg.get('rng'), 0)
+            rng['seed'] = None if self.cfg.get('rng') == 'sampled' else rng['seed']
+            return [np.full(10, base + noise * 1e-3, np.float32)] * n, 24000
 
     qwen = types.ModuleType('qwen_tts')
     qwen.Qwen3TTSModel = FakeTTS
@@ -85,6 +96,18 @@ class EngineTests(unittest.TestCase):
     def test_ignored_instruct_is_reported_and_still_sent(self):
         eng, rep, _ = self.load({self.small: {'instruct': 'ignored'}, self.large: {}})
         self.assertEqual(rep['instruct'], 'ignored by model')
+        self.assertEqual(eng._kwargs()['instruct'], tts_engine.INSTRUCT)
+
+    def test_sampling_model_needs_the_seed_to_judge_the_instruction(self):
+        # v2 bug: unseeded sampling made every model look like it used the instruction.
+        _e, rep, _ = self.load({self.small: {'instruct': 'ignored', 'rng': 'sampled'}, self.large: {}})
+        self.assertEqual(rep['instruct'], 'ignored by model')
+        _e, rep, _ = self.load({self.small: {'instruct': 'used', 'rng': 'sampled'}, self.large: {}})
+        self.assertEqual(rep['instruct'], 'used')
+
+    def test_unreproducible_synthesis_is_not_misreported(self):
+        eng, rep, _ = self.load({self.small: {'instruct': 'ignored', 'rng': 'unseedable'}, self.large: {}})
+        self.assertTrue(rep['instruct'].startswith('sent (effect not measurable'))
         self.assertEqual(eng._kwargs()['instruct'], tts_engine.INSTRUCT)
 
     def test_rejected_instruct_is_dropped_not_fatal(self):
@@ -148,7 +171,9 @@ class CompareTests(unittest.TestCase):
         good = self.result(2900, 0.6, [40, 50, 45], 0.03)
         self.assertTrue(all(s == 'PASS' for _n, s, _d in compare_tts.verdict(ref, good)))
         bad = self.result(4800, 1.2, [400, 50, 45], 0.10, instruct='ignored by model')
+        bad['deterministic'] = False
         status = {n: s for n, s, _d in compare_tts.verdict(ref, bad)}
+        self.assertEqual(status['reproducible'], 'WARN')
         self.assertEqual(status['VRAM'], 'FAIL')
         self.assertEqual(status['real time'], 'FAIL')
         self.assertEqual(status['barge-in cancel'], 'FAIL')

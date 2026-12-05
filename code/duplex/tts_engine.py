@@ -9,8 +9,9 @@ weights need about 2 GB less VRAM.
 What is NOT identical, and is reported instead of hidden:
   * the audio: a smaller model renders the same speaker slightly differently;
   * the style instruction ("Lively, warm, ..."): the 0.6B CustomVoice may ignore it. At
-    start-up the engine synthesises one phrase with and without it (greedy, so the
-    comparison is exact) and reports `instruct: used | ignored by model | unsupported`.
+    start-up the engine synthesises one phrase with and without it from the same random
+    seed (the code predictor samples, so unseeded runs always differ) and reports
+    `instruct: used | ignored by model | unsupported | sent (effect not measurable ...)`.
 
 Fallback (nothing is retrained; the 1.7B stays on disk until the 0.6B is verified):
 each candidate must load, offer the speaker and synthesise a warm-up phrase. Any failure
@@ -39,6 +40,7 @@ INSTRUCT = ('Lively, warm, conversational American English. Natural pacing, '
             'a slight smile in the voice, clear articulation.')
 MAX_NEW_TOKENS = 256
 PROBE_TEXT = 'Hello there, how are you today?'
+PROBE_SEED = 1234
 
 
 class CandidateRejected(Exception):
@@ -166,8 +168,23 @@ class TTSEngine:
                 return sorted(str(s) for s in value)
         return []
 
+    @staticmethod
+    def seed(value=PROBE_SEED):
+        """Same random stream for both probes.
+
+        The talker decodes greedily, but Qwen3-TTS samples the code predictor's 15 extra
+        codebooks per frame by default, so two unseeded runs of the same text always
+        differ. Without a fixed seed the instruction check below reported 'used' for any
+        model (RunPod v2: both 0.6B and 1.7B were "non-deterministic").
+        """
+        try:
+            import torch
+            torch.manual_seed(value)          # seeds CPU and every CUDA device
+        except Exception:
+            pass
+
     def _check_instruct(self):
-        """Does the style instruction change the audio? (Greedy decoding: exact comparison.)"""
+        """Does the style instruction change the audio? (Same seed: exact comparison.)"""
         if not self.want_instruct:
             self.instruct = None
             self.report['instruct'] = 'off (AIDEN_TTS_INSTRUCT=0)'
@@ -175,6 +192,7 @@ class TTSEngine:
             return
         self.instruct = INSTRUCT
         try:
+            self.seed()
             with_style = self.synthesize(PROBE_TEXT)[0][0]
         except self.Cancelled:
             raise
@@ -185,7 +203,15 @@ class TTSEngine:
             self.report['instruct'] = f'unsupported, not sent ({type(exc).__name__})'
             return
         self.instruct = None
+        self.seed()
         plain = self.synthesize(PROBE_TEXT)[0][0]
+        self.seed()
+        repeat = self.synthesize(PROBE_TEXT)[0][0]
+        if not _same_audio(plain, repeat):
+            # Seeding did not make synthesis reproducible, so no conclusion is possible.
+            self.report['instruct'] = 'sent (effect not measurable: synthesis not reproducible)'
+            self.instruct = INSTRUCT
+            return
         if _same_audio(with_style, plain):
             # Kept as sent (harmless), but the speaking style is the model's default.
             self.report['instruct'] = 'ignored by model'
