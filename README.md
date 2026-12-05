@@ -103,12 +103,13 @@ bash scripts/smoke_test.sh     # one text turn must print a reply
 | Web search | Tavily; results are data, sanitised, and never instructions |
 | Tool waits | `HOLD` state with the mic live; result appended to the same turn (no re-ask) |
 | Corrections | ledger + epoch cancellation; a correction replaces the old detail |
-| Voice | Qwen3-TTS 1.7B CustomVoice ("Aiden"), streamed per clause |
+| Voice | Qwen3-TTS 0.6B CustomVoice ("Aiden"), 1.7B fallback, streamed per clause |
 
 ## Repository layout
 
 ```
-code/duplex/        server.py, live_session.py, voice_worker.py, gpu_monitor.py,
+code/duplex/        server.py, live_session.py, voice_worker.py, tts_engine.py,
+                    compare_tts.py, gpu_monitor.py,
                     tavily_search.py, avatar_sink.py, page.html, tests
 code/stage1/        model loading, data contract, training heads (for reference)
 code/build_stage1_examples.py   tool schemas
@@ -167,6 +168,35 @@ and **export** to download everything as JSON for a bug report. `Debug` hides th
 Existing installs: `.venv-thinker/bin/pip install -c <(echo torch==2.8.0) flash-linear-attention`.
 Logs: `BRAIN_READY` shows `fla`, `lora`, `logits_to_keep`; `VOICE_READY` shows `tts_fast`;
 each turn prints `[thinker] … decode_p50=…ms/tok` and `[speak …] rtf=…`.
+
+## TTS model
+
+The voice worker serves **Qwen3-TTS-12Hz-0.6B-CustomVoice** by default and keeps the
+original **1.7B** as an automatic fallback (`code/duplex/tts_engine.py`). The 0.6B is the
+same family: same "Aiden" speaker, API, tokenizer and 24 kHz output. So `tts_fast` (CUDA
+graph, per-frame barge-in cancel) and every caller stay unchanged, with about 2 GB less VRAM
+(estimate; measure it as below).
+
+| Switch | Effect |
+| --- | --- |
+| `AIDEN_TTS_VARIANT=0.6b` (default) | 0.6B; falls back to the 1.7B if it is missing, out of memory, lacks the speaker or fails warm-up |
+| `AIDEN_TTS_VARIANT=1.7b` | the original model, exactly the previous behaviour |
+| `AIDEN_TTS_SKIP_FALLBACK=1` | `download_checkpoints.sh` skips the 1.7B |
+
+What is not identical: the 0.6B renders the voice slightly differently, and it may ignore
+the style instruction. The worker tests the instruction at start-up and reports it in
+`VOICE_READY` (`instruct: used | ignored by model | unsupported`), together with
+`tts_model` and `fallback_used`.
+
+Measure both models on your GPU before relying on the 0.6B (stop the server first):
+
+```bash
+.venv-voice/bin/python code/duplex/compare_tts.py     --model 1.7b=models/qwen3-tts --model 0.6b=models/qwen3-tts-0.6b     --whisper models/whisper --out logs/tts_comparison
+```
+
+It reports VRAM, RTF, first-audio time, barge-in cancel time, batched clauses and Whisper word
+error rate, and gives a PASS/FAIL verdict. It also saves the WAVs side by side, because voice
+similarity can only be judged by listening.
 
 ## GPU resource logs
 

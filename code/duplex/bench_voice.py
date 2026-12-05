@@ -31,18 +31,17 @@ def child(mode, repeats):
     os.environ['AIDEN_TTS_FAST'] = mode
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import torch
-    from qwen_tts import Qwen3TTSModel
-    import tts_fast
-    from voice_worker import INSTRUCT, TTS_MODEL
-    tts = Qwen3TTSModel.from_pretrained(TTS_MODEL, device_map='cuda:0', dtype=torch.bfloat16,
-                                        attn_implementation='sdpa', local_files_only=True)
-
-    def synth(text):
-        return tts.generate_custom_voice(text=text, language='English', speaker='Aiden',
-                                         instruct=INSTRUCT, max_new_tokens=256, do_sample=False)
-
-    report = tts_fast.install(tts, lambda: synth('Hello.'), mode)
-    out = {'mode': mode, 'active': report.get('mode'), 'phrases': {}}
+    import tts_engine
+    from voice_worker import TTS_MODEL
+    # Same loader as the voice worker (AIDEN_TTS_MODEL, i.e. the 0.6B by default; no
+    # fallback here, so the numbers are for exactly that model).
+    engine = tts_engine.TTSEngine([(tts_engine.describe(TTS_MODEL), TTS_MODEL)], fast_mode=mode,
+                                  log=lambda m: print(m, file=sys.stderr, flush=True))
+    loaded = engine.load()
+    synth = engine.synthesize
+    report = loaded.get('tts_fast_report') or {}
+    out = {'mode': mode, 'model': loaded.get('tts_model'), 'active': report.get('mode'),
+           'instruct': loaded.get('instruct'), 'phrases': {}}
     for name, text in PHRASES.items():
         runs = []
         for _ in range(repeats):

@@ -27,7 +27,7 @@ if [ ! -f "$ROOT/checkpoints/stage2_final.pt" ] || [ ! -f "$ROOT/models/qwen3.5-
   "$HF" download sadmN/aiden-duplex --include "models/qwen3.5-4b/*" --include "checkpoints/*" --local-dir "$ROOT"
 fi
 
-if [ ! -d "$ROOT/models/qwen3-tts" ] || [ ! -d "$ROOT/models/whisper" ] || [ ! -d "$ROOT/models/mimi" ]; then
+if [ ! -d "$ROOT/models/qwen3-tts-0.6b" ] || [ ! -d "$ROOT/models/qwen3-tts" ] || [ ! -d "$ROOT/models/whisper" ] || [ ! -d "$ROOT/models/mimi" ]; then
   echo "== downloading TTS / ASR / Mimi (~5 GB) =="
   bash scripts/download_checkpoints.sh
 fi

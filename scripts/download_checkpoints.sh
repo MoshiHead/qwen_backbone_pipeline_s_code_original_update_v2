@@ -6,7 +6,13 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HF="$ROOT/.venv-thinker/bin/hf"
 [ -x "$HF" ] || HF="huggingface-cli"
 
-"$HF" download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir "$ROOT/models/qwen3-tts"
+# TTS: the 0.6B CustomVoice is the default voice model (same "Aiden" speaker and API,
+# ~2 GB less VRAM). The original 1.7B stays as the fallback until the 0.6B is verified
+# on your GPU (code/duplex/compare_tts.py); AIDEN_TTS_SKIP_FALLBACK=1 skips it.
+"$HF" download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir "$ROOT/models/qwen3-tts-0.6b"
+if [ "${AIDEN_TTS_SKIP_FALLBACK:-0}" != 1 ]; then
+  "$HF" download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir "$ROOT/models/qwen3-tts"
+fi
 "$HF" download mobiuslabsgmbh/faster-whisper-large-v3-turbo --local-dir "$ROOT/models/whisper"
 
 # Mimi-8 codec used for causal prosody. The exact tokenizer we trained with lives in

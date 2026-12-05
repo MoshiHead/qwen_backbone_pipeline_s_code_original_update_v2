@@ -8,7 +8,19 @@ PORT=${PORT:-8998}
 
 export AIDEN_BASE_MODEL=${AIDEN_BASE_MODEL:-"$ROOT/models/qwen3.5-4b"}
 export AIDEN_CKPT=${AIDEN_CKPT:-"$ROOT/checkpoints/stage2_final.pt"}
-export AIDEN_TTS_MODEL=${AIDEN_TTS_MODEL:-"$ROOT/models/qwen3-tts"}
+# TTS model: AIDEN_TTS_VARIANT=0.6b (default) serves Qwen3-TTS 0.6B CustomVoice and falls
+# back to the original 1.7B if the 0.6B is missing or fails its start-up checks;
+# AIDEN_TTS_VARIANT=1.7b restores the original model exactly. The voice worker reports
+# which one serves (VOICE_READY ... 'tts_model', 'fallback_used', 'instruct').
+TTS_SMALL="$ROOT/models/qwen3-tts-0.6b"
+TTS_LARGE="$ROOT/models/qwen3-tts"
+case "${AIDEN_TTS_VARIANT:-0.6b}" in
+  1.7b|1.7B) TTS_PRIMARY="$TTS_LARGE"; TTS_FALLBACK="" ;;
+  0.6b|0.6B) TTS_PRIMARY="$TTS_SMALL"; TTS_FALLBACK="$TTS_LARGE" ;;
+  *) echo "AIDEN_TTS_VARIANT must be 0.6b or 1.7b" >&2; exit 2 ;;
+esac
+export AIDEN_TTS_MODEL=${AIDEN_TTS_MODEL:-"$TTS_PRIMARY"}
+export AIDEN_TTS_FALLBACK_MODEL=${AIDEN_TTS_FALLBACK_MODEL-"$TTS_FALLBACK"}
 export AIDEN_ASR_MODEL=${AIDEN_ASR_MODEL:-"$ROOT/models/whisper"}
 MIMI=$(ls "$ROOT/models/mimi"/*.safetensors 2>/dev/null | head -1 || true)
 export AIDEN_MIMI=${AIDEN_MIMI:-$MIMI}
@@ -55,6 +67,7 @@ fi
 
 echo "Aiden on http://$HOST:$PORT"
 echo "conversation logs: $AIDEN_LOG_DIR"
+echo "TTS model: $AIDEN_TTS_MODEL (fallback: ${AIDEN_TTS_FALLBACK_MODEL:-none})"
 echo "GPU logs: $AIDEN_GPU_LOG_DIR/<run>/"
 if [ -n "${ACCESS_CODE_FILE:-}" ]; then
   echo "access code: $(cat "$ACCESS_CODE_FILE")"

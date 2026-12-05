@@ -33,7 +33,10 @@ import soundfile as sf
 import torch
 
 import gpu_monitor
+import tts_engine
 
+# Primary TTS model directory (scripts/run_server.sh: the 0.6B CustomVoice) and the
+# fallback tried when it cannot serve (the original 1.7B). See tts_engine.py.
 TTS_MODEL = os.environ.get('AIDEN_TTS_MODEL',
                            '/workspace/chroma_duplex_demo/models/qwen3_tts_1.7b_customvoice')
 ASR_PATH = os.environ.get('AIDEN_ASR_MODEL',
@@ -51,8 +54,7 @@ MIMI_CHUNK = 1920 * 10
 # GPU log names for each request op (logs/gpu/<run>/voice-<lane>.log).
 OP_NAMES = {'tts': 'tts: Qwen3-TTS synthesis', 'asr': 'asr: Whisper + Mimi prosody',
             'partial': 'asr: Whisper partial', 'onset': 'prosody: Mimi onset'}
-INSTRUCT = ('Lively, warm, conversational American English. Natural pacing, '
-            'a slight smile in the voice, clear articulation.')
+INSTRUCT = tts_engine.INSTRUCT
 
 
 def wav_bytes(w, sr):
@@ -111,19 +113,24 @@ def main():
     mon = gpu_monitor.init(f'voice-{args.lane}')
     requests = Requests()
     fast_report = None
-    tts = asr = mimi = None
+    engine = asr = mimi = None
+    tts_report = {}
     gate = None            # neural speech gate, loaded by the input lane only
     gate_status = 'not used'
     Cancelled = type('NeverRaised', (Exception,), {})  # replaced in the TTS lane
     if args.lane == 'tts':
-        from qwen_tts import Qwen3TTSModel
-        import tts_fast
-        Cancelled = tts_fast.Cancelled
-        with mon.phase('load', 'tts: Qwen3-TTS 1.7B CustomVoice', path=TTS_MODEL):
-            tts = Qwen3TTSModel.from_pretrained(TTS_MODEL, device_map='cuda:0',
-                                                dtype=torch.bfloat16,
-                                                attn_implementation='sdpa', local_files_only=True)
-        mon.register_modules('after load', {'Qwen3-TTS 1.7B CustomVoice': tts})
+        # Primary model (0.6B) with a verified fallback (1.7B); also installs tts_fast,
+        # which keeps the CUDA-graph code predictor and per-frame barge-in cancellation.
+        candidates = tts_engine.candidates_from_env() or [(tts_engine.describe(TTS_MODEL), TTS_MODEL)]
+        engine = tts_engine.TTSEngine(
+            candidates, speaker=os.environ.get('AIDEN_TTS_SPEAKER', 'Aiden'),
+            use_instruct=os.environ.get('AIDEN_TTS_INSTRUCT', '1') != '0',
+            fast_mode=os.environ.get('AIDEN_TTS_FAST', 'graph'),
+            is_cancelled=requests.is_cancelled,
+            log=lambda m: print(m, file=sys.stderr, flush=True))
+        tts_report = engine.load()
+        Cancelled = engine.Cancelled
+        fast_report = tts_report.get('tts_fast_report') or {}
     else:
         from faster_whisper import WhisperModel
         # CTranslate2 allocates outside torch: probe=True initialises CUDA first so the
@@ -141,9 +148,11 @@ def main():
 
     def release():
         """Drop the models at exit so the unload is measured (runs from the monitor's close)."""
-        nonlocal tts, asr, mimi, gate
+        nonlocal engine, asr, mimi, gate
         with mon.phase('unload', f'voice-{args.lane}: all models', probe=False):
-            tts = asr = mimi = gate = None
+            if engine is not None:
+                engine.release()
+            engine = asr = mimi = gate = None
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -151,16 +160,10 @@ def main():
     mon.on_exit(release)
 
     def synthesize(text):
-        return tts.generate_custom_voice(text=text, language='English', speaker='Aiden',
-                                         instruct=INSTRUCT, max_new_tokens=256,
-                                         do_sample=False)
+        return engine.synthesize(text)
 
     def synth_batch(texts):
-        n = len(texts)
-        return tts.generate_custom_voice(text=list(texts), language='English',
-                                         speaker=['Aiden'] * n,
-                                         instruct=[INSTRUCT] * n,
-                                         max_new_tokens=256, do_sample=False)
+        return engine.synth_batch(texts)
 
     @torch.no_grad()
     def prosody(x16):
@@ -189,15 +192,7 @@ def main():
         keep = int(len(x16) // 1280)  # only complete 80 ms frames
         return lat[:, :keep].numpy()
 
-    if args.lane == 'tts':
-        # Installs the fast code-predictor path (see tts_fast.py) and warms the model;
-        # AIDEN_TTS_FAST=off keeps the original Hugging Face generate path.
-        with mon.phase('warmup', 'tts: fast path install + warm-up') as info:
-            fast_report = tts_fast.install(tts, lambda: synthesize('Hello.'),
-                                           os.environ.get('AIDEN_TTS_FAST', 'graph'),
-                                           requests.is_cancelled)
-            info['mode'] = (fast_report or {}).get('mode')
-    else:
+    if args.lane == 'input':
         with mon.phase('warmup', 'asr: Whisper + Mimi warm-up'):
             silence = np.zeros(8000, dtype=np.float32)
             list(asr.transcribe(silence, beam_size=1, language='en', word_timestamps=True)[0])
@@ -208,6 +203,11 @@ def main():
     ready = {'ready': True, 'lane': args.lane, 'warm_s': round(time.time() - t0, 2)}
     if fast_report is not None:
         ready['tts_fast'] = fast_report.get('mode')
+    if tts_report:
+        # Which model serves, whether the 1.7B fallback was needed and why, and whether
+        # the style instruction has any effect on this model.
+        ready.update({k: tts_report.get(k) for k in ('tts_model', 'fallback_used', 'rejected',
+                                                     'instruct', 'speaker', 'load_s')})
     if args.lane == 'input':
         ready['speech_gate'] = gate_status
     print(json.dumps(ready), flush=True)
