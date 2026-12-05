@@ -108,7 +108,7 @@ bash scripts/smoke_test.sh     # one text turn must print a reply
 ## Repository layout
 
 ```
-code/duplex/        server.py, live_session.py, voice_worker.py,
+code/duplex/        server.py, live_session.py, voice_worker.py, gpu_monitor.py,
                     tavily_search.py, avatar_sink.py, page.html, tests
 code/stage1/        model loading, data contract, training heads (for reference)
 code/build_stage1_examples.py   tool schemas
@@ -167,6 +167,33 @@ and **export** to download everything as JSON for a bug report. `Debug` hides th
 Existing installs: `.venv-thinker/bin/pip install -c <(echo torch==2.8.0) flash-linear-attention`.
 Logs: `BRAIN_READY` shows `fla`, `lora`, `logits_to_keep`; `VOICE_READY` shows `tts_fast`;
 each turn prints `[thinker] … decode_p50=…ms/tok` and `[speak …] rtf=…`.
+
+## GPU resource logs
+
+Every server run writes a folder `logs/gpu/<YYYYmmdd_HHMMSS>/` (`AIDEN_GPU_LOG_DIR`
+changes the base, `AIDEN_GPU_LOG=0` disables it). Each process logs to its own files:
+
+| File | Contents |
+| --- | --- |
+| `thinker.log` / `.jsonl` | Qwen3.5 thinker: load, warm-ups, LoRA merge, every reply turn and floor decision, unload |
+| `voice-tts.log` / `.jsonl` | Qwen3-TTS: load, fast-path warm-up, every synthesis, unload |
+| `voice-input.log` / `.jsonl` | Whisper, Mimi, speech gate: load, warm-up, every ASR/onset/partial request, unload |
+| `devices.log` / `.jsonl` | every 5 s (`AIDEN_GPU_SAMPLE_S`): per GPU utilisation %, memory utilisation %, used/free/total, temperature, power, and memory per process (thinker / voice-tts / voice-input) |
+| `summary_<process>.json` | per-process totals, rewritten every minute and at exit |
+| `summary.txt` / `summary.json` | GPUs in use, processes, models, loads and operations ranked by VRAM and GPU time |
+
+Each phase records timestamps, duration, and for every CUDA device the allocated,
+reserved, peak and free memory before and after. The model breakdown lists parameter
+memory per model and sub-module. `.log` files are for reading; `.jsonl` files have one
+JSON object per line for analysis. High-frequency operations (`decide`, `onset`,
+`partial`) are only in the `.jsonl` unless `AIDEN_GPU_LOG_ALL_OPS=1`.
+
+Utilisation and per-process memory come from NVML (`nvidia-ml-py`, installed by
+`install_env.sh`), with `nvidia-smi` as a fallback. Without either, and on CPU-only
+machines, the logs still have phase timings, torch allocator figures and process RSS.
+Whisper (CTranslate2) allocates outside torch, so its footprint appears as the
+device-used change of its load phase. Inside some containers NVML cannot see
+process IDs, and the per-process column is then empty.
 
 ## Validation
 

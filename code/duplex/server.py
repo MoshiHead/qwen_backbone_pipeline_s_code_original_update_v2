@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import gc
 import importlib.util
 import json
 import os
@@ -47,6 +48,7 @@ from train_stage2 import embed                           # noqa: E402
 from live_session import Demo, LEAD_WORDS, PublicSpeech, needs_live_data  # noqa: E402
 from tavily_search import TavilySearch, WEB_SEARCH         # noqa: E402
 from convo_log import log_prompts                           # noqa: E402
+import gpu_monitor                                          # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CKPT = os.environ.get('AIDEN_CKPT', str(ROOT / 'checkpoints/stage2_final.pt'))
@@ -76,28 +78,55 @@ def corpus_prompts():
 class Brain:
     def __init__(self, ckpt, system, tools, device='cuda'):
         self.system, self.tools = system, tools
-        (self.tok, self.pid, self.ctrl_ids, self.model, self.vocab, self.proj,
-         self.bias, self.ctrl_emb, self.ctrl_norm, self.ctrl_out, self.aux_head,
-         self.ck) = load_all(ckpt)
-        hidden = self.ck['bias'].shape[0]
-        self.act_head = torch.nn.Linear(hidden, 2).cuda()
-        self.act_norm = torch.nn.LayerNorm(hidden).cuda()
-        if self.ck.get('act_head') is not None:
-            self.act_head.load_state_dict(self.ck['act_head'])
-            self.act_norm.load_state_dict(self.ck['act_norm'])
-        self.act_head.eval()
-        self.act_norm.eval()
+        mon = gpu_monitor.get()
+        with mon.phase('load', 'thinker: Qwen3.5-4B + LoRA + heads', ckpt=str(ckpt)):
+            (self.tok, self.pid, self.ctrl_ids, self.model, self.vocab, self.proj,
+             self.bias, self.ctrl_emb, self.ctrl_norm, self.ctrl_out, self.aux_head,
+             self.ck) = load_all(ckpt)
+            hidden = self.ck['bias'].shape[0]
+            self.act_head = torch.nn.Linear(hidden, 2).cuda()
+            self.act_norm = torch.nn.LayerNorm(hidden).cuda()
+            if self.ck.get('act_head') is not None:
+                self.act_head.load_state_dict(self.ck['act_head'])
+                self.act_norm.load_state_dict(self.ck['act_norm'])
+            self.act_head.eval()
+            self.act_norm.eval()
+        mon.register_modules('after load', self._components())
         self.eos = self.tok.convert_tokens_to_ids('<|im_end|>')
         self.lock = threading.Lock()
         self.keep = {}
-        self.warm()
+        with mon.phase('warmup', 'thinker: first forward'):
+            self.warm()
         self.info = {'model_type': getattr(self.model.config, 'model_type', '?'),
                      'fla': self._importable('fla'),
                      'causal_conv1d': self._importable('causal_conv1d'),
                      'logits_to_keep': bool(self.keep)}
-        self.info['lora'] = self._merge_lora()
-        self.warm()
-        self.info['decide_warm_ms'] = self._warm_decide()
+        with mon.phase('warmup', 'thinker: LoRA merge') as info:
+            self.info['lora'] = info['result'] = self._merge_lora()
+        mon.register_modules(f'after LoRA merge ({self.info["lora"]})', self._components())
+        with mon.phase('warmup', 'thinker: warm after merge'):
+            self.warm()
+        with mon.phase('warmup', 'thinker: floor-decision warm-up'):
+            self.info['decide_warm_ms'] = self._warm_decide()
+
+    def _components(self):
+        """Named GPU-resident parts of the thinker, for the VRAM breakdown log."""
+        return {'Qwen3.5-4B language model': self.model,
+                'prosody projector': self.proj,
+                'control head (emb/norm/out)': [self.ctrl_emb, self.ctrl_norm, self.ctrl_out],
+                'act head': [self.act_head, self.act_norm],
+                'aux head': self.aux_head,
+                'prosody bias': self.bias}
+
+    def unload(self):
+        """Release the thinker's GPU memory (server shutdown); logged as an unload phase."""
+        with self.lock, gpu_monitor.get().phase('unload', 'thinker: all models'):
+            for attr in ('model', 'proj', 'bias', 'ctrl_emb', 'ctrl_norm', 'ctrl_out',
+                         'aux_head', 'act_head', 'act_norm', 'ck'):
+                setattr(self, attr, None)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def _warm_decide(self):
         """Run the floor-decision path once per prompt-size class before serving.
@@ -111,8 +140,8 @@ class Brain:
         t0 = time.time()
         vec = base64.b64encode(np.zeros(512, np.float16).tobytes()).decode()
         for played in ('', 'The Eiffel Tower was built for the 1889 World’s Fair in Paris. ' * 8):
-            self.decide(SimpleNamespace(events=[{'vec': vec}], history=[], played=played,
-                                        tools_ctx=[], available_tools=None))
+            self._decide(SimpleNamespace(events=[{'vec': vec}], history=[], played=played,
+                                         tools_ctx=[], available_tools=None))
         torch.cuda.synchronize()
         return round((time.time() - t0) * 1000)
 
@@ -278,6 +307,10 @@ class Brain:
     # ---------------- generation
     def decide(self, sess, aux=None):
         """Floor decision at the current context (no text generated)."""
+        with gpu_monitor.get().phase('inference', 'thinker: floor decision', op='decide'):
+            return self._decide(sess, aux)
+
+    def _decide(self, sess, aux=None):
         with self.lock, torch.no_grad():
             ids, pos, vecs = self.build(sess)
             batch = {'input_ids': torch.tensor([ids], device='cuda'),
@@ -301,6 +334,16 @@ class Brain:
             return f'<prompt unavailable: {exc!r}>'
 
     def turn(self, sess, emit, cancelled, pause=None):
+        """One reply turn, measured as a GPU inference phase (see _turn)."""
+        with gpu_monitor.get().phase('inference', 'thinker: reply turn', op='turn') as info:
+            def observed(kind, **fields):
+                if kind == 'trace':   # token counts and stop reason for the GPU log
+                    info.update(tokens=fields.get('tokens'), prompt_tokens=fields.get('prompt_tokens'),
+                                stop=fields.get('stop_reason'))
+                return emit(kind, **fields)
+            return self._turn(sess, observed, cancelled, pause)
+
+    def _turn(self, sess, emit, cancelled, pause=None):
         """Decode from a snapshot; release the GPU lock between decode steps.
 
         `pause()` returning True means the reply text is already well ahead of speech
@@ -412,6 +455,8 @@ class Voice:
             self.python, '-u', self.script, self.lane,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=None, limit=64 * 1024 * 1024)
+        # Lets the device sampler attribute this process's NVML memory to its lane.
+        gpu_monitor.get().register_pid(self.proc.pid, f'voice-{self.lane}')
         self.reader = asyncio.create_task(self._reader())
         ready = asyncio.create_task(self.ready.wait())
         try:
@@ -512,6 +557,11 @@ def main():
                   else os.environ.get('TAVILY_API_KEY', '').strip())
     if args.tavily_key_file and not tavily_key:
         ap.error('The configured Tavily key file is empty')
+    # GPU resource logs (logs/gpu/<run>/). Started before the workers are spawned so they
+    # inherit AIDEN_GPU_RUN and write into the same run folder. AIDEN_GPU_LOG=0 disables.
+    gpu = gpu_monitor.init('thinker', sample_devices=True)
+    if gpu.enabled:
+        print(f'GPU logs: {gpu.dir}', flush=True)
     app_state = Demo((HERE / 'page.html').read_text(encoding='utf-8'), args.ckpt, args.tool_delay,
                      public_origin=args.public_origin, access_code=access_code,
                      web_search=TavilySearch(tavily_key, live=needs_live_data) if tavily_key else None,
@@ -541,6 +591,15 @@ def main():
             yield
         finally:
             await asyncio.gather(app_state.input.close(), app_state.tts.close())
+            # Workers have written their own summaries by now; log the thinker's unload
+            # and write the combined ranking (logs/gpu/<run>/summary.txt).
+            brain = getattr(app_state, 'brain', None)
+            if brain is not None and gpu.enabled and os.environ.get('AIDEN_GPU_UNLOAD_ON_EXIT', '1') != '0':
+                try:
+                    await asyncio.to_thread(brain.unload)
+                except Exception as exc:
+                    print(f'thinker unload failed: {exc!r}', flush=True)
+            gpu.close()
 
     a = web.Application(client_max_size=16384)
     a.cleanup_ctx.append(workers)

@@ -25,6 +25,12 @@ mkdir -p "$TRITON_CACHE_DIR"
 export AIDEN_LOG_DIR=${AIDEN_LOG_DIR:-"$ROOT/logs/conversations"}
 mkdir -p "$AIDEN_LOG_DIR"
 
+# GPU resource logs: one folder per server run, logs/gpu/<YYYYmmdd_HHMMSS>/ (VRAM per
+# model, utilisation samples, load/inference/unload phases, summary.txt ranking).
+# AIDEN_GPU_LOG=0 switches them off; AIDEN_GPU_SAMPLE_S sets the sampling interval.
+export AIDEN_GPU_LOG_DIR=${AIDEN_GPU_LOG_DIR:-"$ROOT/logs/gpu"}
+mkdir -p "$AIDEN_GPU_LOG_DIR"
+
 # Open by default: anyone who can reach HOST:PORT gets the page.
 # Set ACCESS_CODE_FILE=/path/to/code to require a code (the file is created with a
 # random code, 20+ chars, if it does not exist yet).
@@ -49,6 +55,7 @@ fi
 
 echo "Aiden on http://$HOST:$PORT"
 echo "conversation logs: $AIDEN_LOG_DIR"
+echo "GPU logs: $AIDEN_GPU_LOG_DIR/<run>/"
 if [ -n "${ACCESS_CODE_FILE:-}" ]; then
   echo "access code: $(cat "$ACCESS_CODE_FILE")"
 fi

@@ -16,11 +16,13 @@ PROSODY-marker prompt shape as training instead of a clean-text fallback.
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import base64
 import io
 import json
 import queue
+import signal
 import sys
 import threading
 import time
@@ -29,6 +31,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 import torch
+
+import gpu_monitor
 
 TTS_MODEL = os.environ.get('AIDEN_TTS_MODEL',
                            '/workspace/chroma_duplex_demo/models/qwen3_tts_1.7b_customvoice')
@@ -44,6 +48,9 @@ MOSHI_SRC = os.environ.get('AIDEN_MOSHI_SRC',
 SR = 24000
 FRAME_RATE = 12.5
 MIMI_CHUNK = 1920 * 10
+# GPU log names for each request op (logs/gpu/<run>/voice-<lane>.log).
+OP_NAMES = {'tts': 'tts: Qwen3-TTS synthesis', 'asr': 'asr: Whisper + Mimi prosody',
+            'partial': 'asr: Whisper partial', 'onset': 'prosody: Mimi onset'}
 INSTRUCT = ('Lively, warm, conversational American English. Natural pacing, '
             'a slight smile in the voice, clear articulation.')
 
@@ -98,8 +105,13 @@ def main():
     parser.add_argument('lane', choices=('tts', 'input'))
     args = parser.parse_args()
     t0 = time.time()
+    # The server stops workers with SIGTERM; exit through atexit so the GPU monitor can
+    # log the unload and write this lane's summary. Logs go to files, never stdout.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    mon = gpu_monitor.init(f'voice-{args.lane}')
     requests = Requests()
     fast_report = None
+    tts = asr = mimi = None
     gate = None            # neural speech gate, loaded by the input lane only
     gate_status = 'not used'
     Cancelled = type('NeverRaised', (Exception,), {})  # replaced in the TTS lane
@@ -107,17 +119,36 @@ def main():
         from qwen_tts import Qwen3TTSModel
         import tts_fast
         Cancelled = tts_fast.Cancelled
-        tts = Qwen3TTSModel.from_pretrained(TTS_MODEL, device_map='cuda:0',
-                                            dtype=torch.bfloat16,
-                                            attn_implementation='sdpa', local_files_only=True)
+        with mon.phase('load', 'tts: Qwen3-TTS 1.7B CustomVoice', path=TTS_MODEL):
+            tts = Qwen3TTSModel.from_pretrained(TTS_MODEL, device_map='cuda:0',
+                                                dtype=torch.bfloat16,
+                                                attn_implementation='sdpa', local_files_only=True)
+        mon.register_modules('after load', {'Qwen3-TTS 1.7B CustomVoice': tts})
     else:
         from faster_whisper import WhisperModel
-        asr = WhisperModel(ASR_PATH, device='cuda', compute_type='float16')
+        # CTranslate2 allocates outside torch: probe=True initialises CUDA first so the
+        # device-level free-memory delta isolates Whisper's own weights.
+        with mon.phase('load', 'asr: faster-whisper large-v3-turbo (CTranslate2)', probe=True,
+                       path=ASR_PATH, note='outside torch allocator; see device used delta'):
+            asr = WhisperModel(ASR_PATH, device='cuda', compute_type='float16')
         sys.path.insert(0, MOSHI_SRC)
         from moshi.models.loaders import get_mimi
-        mimi = get_mimi(Path(MIMI_CKPT), device='cuda')
-        mimi.set_num_codebooks(8)
-        mimi.eval()
+        with mon.phase('load', 'prosody: Mimi codec', path=MIMI_CKPT):
+            mimi = get_mimi(Path(MIMI_CKPT), device='cuda')
+            mimi.set_num_codebooks(8)
+            mimi.eval()
+        mon.register_modules('after load', {'Mimi codec': mimi})
+
+    def release():
+        """Drop the models at exit so the unload is measured (runs from the monitor's close)."""
+        nonlocal tts, asr, mimi, gate
+        with mon.phase('unload', f'voice-{args.lane}: all models', probe=False):
+            tts = asr = mimi = gate = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    mon.on_exit(release)
 
     def synthesize(text):
         return tts.generate_custom_voice(text=text, language='English', speaker='Aiden',
@@ -161,15 +192,19 @@ def main():
     if args.lane == 'tts':
         # Installs the fast code-predictor path (see tts_fast.py) and warms the model;
         # AIDEN_TTS_FAST=off keeps the original Hugging Face generate path.
-        fast_report = tts_fast.install(tts, lambda: synthesize('Hello.'),
-                                       os.environ.get('AIDEN_TTS_FAST', 'graph'),
-                                       requests.is_cancelled)
+        with mon.phase('warmup', 'tts: fast path install + warm-up') as info:
+            fast_report = tts_fast.install(tts, lambda: synthesize('Hello.'),
+                                           os.environ.get('AIDEN_TTS_FAST', 'graph'),
+                                           requests.is_cancelled)
+            info['mode'] = (fast_report or {}).get('mode')
     else:
-        silence = np.zeros(8000, dtype=np.float32)
-        list(asr.transcribe(silence, beam_size=1, language='en', word_timestamps=True)[0])
-        prosody(silence)
+        with mon.phase('warmup', 'asr: Whisper + Mimi warm-up'):
+            silence = np.zeros(8000, dtype=np.float32)
+            list(asr.transcribe(silence, beam_size=1, language='en', word_timestamps=True)[0])
+            prosody(silence)
         import speech_gate
-        gate, gate_status = speech_gate.load()
+        with mon.phase('load', 'speech gate'):
+            gate, gate_status = speech_gate.load()
     ready = {'ready': True, 'lane': args.lane, 'warm_s': round(time.time() - t0, 2)}
     if fast_report is not None:
         ready['tts_fast'] = fast_report.get('mode')
@@ -188,6 +223,7 @@ def main():
             print(json.dumps({'id': rid, 'error': 'cancelled'}), flush=True)
             continue
         requests.current = rid
+        gpu_phase = mon.begin('inference', OP_NAMES.get(op, str(op)), op=op)
         try:
             if args.lane == 'tts' and op == 'tts':
                 texts = req.get('texts')
@@ -294,6 +330,7 @@ def main():
                               else repr(exc)[:400]}),
                   flush=True)
         finally:
+            mon.end(gpu_phase)
             requests.cancelled.discard(rid)
             requests.current = None
 

@@ -35,6 +35,11 @@ python3.12 -m venv "$ROOT/.venv-voice"
 "$ROOT/.venv-voice/bin/pip" install -q faster-whisper==1.2.1 transformers==4.57.3 soundfile==0.14.0 librosa==1.0.1 sphn==0.2.1 numpy==2.5.2 aiohttp==3.14.5
 "$ROOT/.venv-voice/bin/pip" install -q qwen-tts==0.1.1 || echo "qwen_tts wheel unavailable: install manually"
 
+# NVML bindings for GPU monitoring (utilisation, per-process memory). Optional: without
+# them the monitor falls back to nvidia-smi, or to torch allocator stats only.
+"$ROOT/.venv-thinker/bin/pip" install -q nvidia-ml-py psutil || echo "WARNING: nvidia-ml-py unavailable; GPU logs use nvidia-smi"
+"$ROOT/.venv-voice/bin/pip" install -q nvidia-ml-py psutil || echo "WARNING: nvidia-ml-py unavailable in the voice env"
+
 "$ROOT/.venv-thinker/bin/python" -c "import torch,transformers,peft,aiohttp;print('thinker ok',torch.__version__,transformers.__version__)"
 "$ROOT/.venv-voice/bin/python" -c "import torch,faster_whisper;print('voice ok',torch.__version__)"
 echo "Install complete. Next: scripts/download_checkpoints.sh"
